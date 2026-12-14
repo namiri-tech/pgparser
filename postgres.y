@@ -350,7 +350,7 @@ type ImportQual struct {
 %type <stmt>         SelectStmt PreparableStmt select_no_parens select_with_parens select_clause simple_select
 %type <stmt>         InsertStmt UpdateStmt DeleteStmt MergeStmt CopyStmt
 %type <stmt>         CreateStmt IndexStmt AlterTableStmt DropStmt RenameStmt CreateAsStmt CreateAssertionStmt RuleStmt
-%type <stmt>         CreateTableGroupStmt AlterTableGroupStmt
+%type <stmt>         CreateTableGroupStmt CreateForeignTableGroupStmt AlterTableGroupStmt
 %type <list>         opt_tablegroup_shards shard_range_list
 %type <stmt>         ClusterStmt ReindexStmt CheckPointStmt DiscardStmt
 %type <stmt>         DeclareCursorStmt FetchStmt ClosePortalStmt PrepareStmt ExecuteStmt DeallocateStmt
@@ -670,6 +670,7 @@ stmt:
 		|	AlterTableStmt							{ $$ = $1 }
 		|	AlterTableGroupStmt						{ $$ = $1 }
 		|	CreateTableGroupStmt					{ $$ = $1 }
+		|	CreateForeignTableGroupStmt				{ $$ = $1 }
 		|	DropStmt								{ $$ = $1 }
 		|	RenameStmt								{ $$ = $1 }
 		|	CreateFunctionStmt						{ $$ = $1 }
@@ -911,30 +912,12 @@ qualified_name:
 			}
 		|	ColId indirection
 			{
-				// Handle complex qualified names like "schema.table.field" or "catalog.schema.table"
-				// This creates a RangeVar from indirection - for now we'll handle 2-part names only
-				// Full indirection support would require more complex parsing
-				if len($2.Items) == 1 {
-					if str, ok := $2.Items[0].(*ast.String); ok {
-						$$ = &ast.RangeVar{
-							SchemaName: $1,
-							RelName:    str.SVal,
-							Inh:        true, // inheritance enabled by default
-						}
-					} else {
-						// Complex indirection - return a simpler form for now
-						$$ = &ast.RangeVar{
-							RelName: $1,
-							Inh:     true, // inheritance enabled by default
-						}
-					}
-				} else {
-					// Multiple indirection elements - return simple form
-					$$ = &ast.RangeVar{
-						RelName: $1,
-						Inh:     true, // inheritance enabled by default
-					}
+				rv, err := makeRangeVarFromQualifiedName($1, $2, -1)
+				if err != nil {
+					yylex.Error(err.Error())
+					return 1
 				}
+				$$ = rv
 			}
 		;
 
@@ -7743,9 +7726,10 @@ OptTableSpace:
  *		Multigres tablegroup DDL (docs/sharding/ddl.md)
  *
  *		CREATE TABLEGROUP [IF NOT EXISTS] name [SHARDS ('range', ...)]
+ *		CREATE FOREIGN TABLEGROUP [IF NOT EXISTS] name CONNECTION name
  *		ALTER TABLEGROUP name RENAME TO name
  *		ALTER TABLEGROUP name RESHARD ('range', ...) INTO ('range', ...)
- *		DROP TABLEGROUP is an alternative of DropStmt.
+ *		DROP [FOREIGN] TABLEGROUP is an alternative of DropStmt.
  *
  *****************************************************************************/
 
@@ -7757,6 +7741,17 @@ CreateTableGroupStmt:
 		|	CREATE TABLEGROUP IF_P NOT EXISTS name opt_tablegroup_shards
 				{
 					$$ = ast.NewCreateTableGroupStmt($6, $7, true)
+				}
+		;
+
+CreateForeignTableGroupStmt:
+			CREATE FOREIGN TABLEGROUP name CONNECTION name
+				{
+					$$ = ast.NewCreateForeignTableGroupStmt($4, $6, false)
+				}
+		|	CREATE FOREIGN TABLEGROUP IF_P NOT EXISTS name CONNECTION name
+				{
+					$$ = ast.NewCreateForeignTableGroupStmt($7, $9, true)
 				}
 		;
 
@@ -8591,6 +8586,27 @@ DropStmt:	DROP object_type_any_name IF_P EXISTS any_name_list opt_drop_behavior
 					n.MissingOk = true
 					n.Objects = ast.NewNodeList(ast.NewNodeList(ast.NewString($5)))
 					n.Behavior = $6
+					$$ = n
+				}
+			| DROP FOREIGN TABLEGROUP name opt_drop_behavior
+				{
+					n := &ast.DropStmt{
+						BaseNode: ast.BaseNode{Tag: ast.T_DropStmt},
+					}
+					n.RemoveType = ast.OBJECT_FOREIGN_TABLEGROUP
+					n.Objects = ast.NewNodeList(ast.NewNodeList(ast.NewString($4)))
+					n.Behavior = $5
+					$$ = n
+				}
+			| DROP FOREIGN TABLEGROUP IF_P EXISTS name opt_drop_behavior
+				{
+					n := &ast.DropStmt{
+						BaseNode: ast.BaseNode{Tag: ast.T_DropStmt},
+					}
+					n.RemoveType = ast.OBJECT_FOREIGN_TABLEGROUP
+					n.MissingOk = true
+					n.Objects = ast.NewNodeList(ast.NewNodeList(ast.NewString($6)))
+					n.Behavior = $7
 					$$ = n
 				}
 			| DROP object_type_any_name any_name_list opt_drop_behavior
@@ -12817,7 +12833,11 @@ PublicationObjSpec:
 			}
 		| ColId indirection opt_column_list OptWhereClause
 			{
-				rangeVar := makeRangeVarFromQualifiedName($1, $2, -1)
+				rangeVar, err := makeRangeVarFromQualifiedName($1, $2, -1)
+				if err != nil {
+					yylex.Error(err.Error())
+					return 1
+				}
 				pubTable := ast.NewPublicationTable(rangeVar, $4, $3)
 				$$ = ast.NewPublicationObjSpecTable(ast.PUBLICATIONOBJ_CONTINUATION, pubTable)
 			}
